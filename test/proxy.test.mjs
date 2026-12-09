@@ -62,7 +62,8 @@ test("stale status files are pruned and fresh ones kept", () => {
 });
 
 test("routing status retains the exact recent Jev exchanges", () => {
-  const sid = `history-${process.pid}`;
+  // Unique per run: a pid reused by the OS left the previous run's history in the shared temp dir.
+  const sid = `history-${process.pid}-${Date.now()}`;
   writeDecision(sid, { prompt: "first", jev: { request: { id: 1 }, response: { confidence: 0.6 } } });
   writeDecision(sid, { prompt: "second", jev: { request: { id: 2 }, response: { confidence: 0.8 } } });
   const status = readStatus(sid);

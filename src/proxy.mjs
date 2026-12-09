@@ -12,9 +12,22 @@ import {
   shouldUseExactModel,
 } from "./config.mjs";
 import { askJev } from "./router.mjs";
-import { decide } from "./policy.mjs";
+import { decide, detectOverride, escalateInLoop, loopEscalationTriggers } from "./policy.mjs";
 import { log } from "./log.mjs";
 import { writeDecision, writeStatus } from "./status.mjs";
+import {
+  addSignals,
+  addUsage,
+  appendRecord,
+  continuationSignals,
+  evalConfig,
+  isCorrection,
+  newTurn,
+  outcomeRecord,
+  parseUsage,
+  pruneEvalLog,
+} from "./evallog.mjs";
+import { rankOf } from "./config.mjs";
 
 const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 const debug = (line) => process.env.JEV_DEBUG && log(line);
@@ -167,15 +180,61 @@ export function observeModel(state, current) {
 }
 
 
-export async function startProxy({ upstreamURL = ANTHROPIC_BASE_URL, route = askJev } = {}) {
+/** Short stable hash, so identifiers in the evaluation log are not raw session ids. */
+const shortHash = (text) => createHash("sha1").update(String(text)).digest("hex").slice(0, 12);
+
+/** The decision record for the evaluation log: metadata and Jev's factors, no prompt text. */
+export function decisionRecord({ conv, session, turnId, from, jev, chosen, decision, model, contextTokens, available, override, at = Date.now() }) {
+  const step = rankOf(decision.tier) - rankOf(from);
+  return {
+    type: "decision",
+    ts: new Date(at).toISOString(),
+    turnId,
+    conv,
+    session: session ? shortHash(session) : null,
+    from,
+    jevChoice: chosen?.id ?? null,
+    jevTier: chosen?.tier ?? null,
+    confidence: jev?.confidence ?? null,
+    probabilities: jev?.probabilities ?? null,
+    metrics: jev?.metrics ?? null,
+    jevMs: jev?.ms ?? null,
+    reason: decision.reason,
+    tier: decision.tier,
+    model,
+    change: step > 0 ? "up" : step < 0 ? "down" : "same",
+    contextTokens,
+    available,
+    override,
+  };
+}
+
+export async function startProxy({ upstreamURL = ANTHROPIC_BASE_URL, route = askJev, env = process.env } = {}) {
+  // Optional evaluation log and loop escalation; both off unless their variables are set.
+  const evalCfg = evalConfig(env);
+  const triggers = loopEscalationTriggers(env);
+  if (evalCfg) pruneEvalLog(evalCfg);
+  let turnSeq = 0;
   // Tier routed for each conversation's turn in flight, reused by its follow-up requests and
   // by the cache-rebuild guard, which needs to know what the prompt cache was built on.
   const convos = new Map();
+  const finishTurn = (key, state, userCorrected = null) => {
+    if (evalCfg && state.turn) appendRecord(evalCfg, outcomeRecord(key, state.turn, { userCorrected }));
+    state.turn = null;
+  };
+  const finishAll = () => {
+    for (const [key, state] of convos) finishTurn(key, state);
+  };
+  if (evalCfg) process.once("exit", finishAll);
   const catalog = new Map();
   const stateFor = (key) => {
     let s = convos.get(key);
     if (!s) {
-      if (convos.size > 50) convos.delete(convos.keys().next().value);
+      if (convos.size > 50) {
+        const oldest = convos.keys().next().value;
+        finishTurn(oldest, convos.get(oldest));
+        convos.delete(oldest);
+      }
       convos.set(key, (s = { tier: null }));
     }
     return s;
@@ -189,6 +248,9 @@ export async function startProxy({ upstreamURL = ANTHROPIC_BASE_URL, route = ask
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
       let out = Buffer.concat(chunks);
+      // Turn this request belongs to, when the evaluation log is on; read by the response side.
+      let turnRef = null;
+      let openingRequest = false;
 
       if (/^\/v1\/messages/.test(req.url ?? "")) {
         try {
@@ -242,6 +304,34 @@ export async function startProxy({ upstreamURL = ANTHROPIC_BASE_URL, route = ask
                     : modelForTier(models, tier);
               state.tier = tier;
               state.model = model;
+              state.escalated = false;
+              const bodyHash = evalCfg ? shortHash(JSON.stringify(body.messages)) : null;
+              if (evalCfg && state.turn && state.turn.lastHash === bodyHash) {
+                // The same opening request again: Claude Code retrying after an API error.
+                state.turn.retries += 1;
+              } else if (evalCfg) {
+                finishTurn(key, state, isCorrection(prompt));
+                const turnId = `${key}-${Date.now().toString(36)}-${++turnSeq}`;
+                state.turn = newTurn(turnId);
+                state.turn.lastHash = bodyHash;
+                openingRequest = true;
+                appendRecord(
+                  evalCfg,
+                  decisionRecord({
+                    conv: key,
+                    session: sessionOf(body),
+                    turnId,
+                    from: current,
+                    jev,
+                    chosen,
+                    decision: { tier, reason },
+                    model,
+                    contextTokens,
+                    available,
+                    override: detectOverride(prompt),
+                  }),
+                );
+              }
               fresh = {
                 prompt,
                 model,
@@ -255,6 +345,39 @@ export async function startProxy({ upstreamURL = ANTHROPIC_BASE_URL, route = ask
                   `${current} -> ${tier} (${reason}) ctx~${contextTokens} | ${prompt.slice(0, 60)}`,
               );
             }
+            // A tool-loop continuation: read what the last step did (block types and tool
+            // names only), for the evaluation log and the opt-in loop escalation.
+            if (!prompt && state.tier && Array.isArray(body.tools) && body.tools.length > 0) {
+              const signals = continuationSignals(body);
+              if (signals.toolResults > 0) {
+                if (state.turn) {
+                  const hash = shortHash(JSON.stringify(body.messages));
+                  if (hash === state.turn.lastHash) state.turn.retries += 1;
+                  else addSignals(state.turn, signals);
+                  state.turn.lastHash = hash;
+                }
+                if (triggers.length) {
+                  const models = claudeModels([...catalog.values()]).filter((model) =>
+                    availableTiers().includes(model.tier),
+                  );
+                  const up = escalateInLoop({
+                    tier: state.tier,
+                    escalated: state.escalated,
+                    signals,
+                    triggers,
+                    available: [...new Set(models.map((model) => model.tier))],
+                  });
+                  if (up) {
+                    debug(`${key} loop escalation ${state.tier} -> ${up.tier} (${up.reason})`);
+                    state.turn?.escalations.push({ from: state.tier, to: up.tier, reason: up.reason, atRequest: state.turn.requests });
+                    state.tier = up.tier;
+                    state.model = modelForTier(models, up.tier);
+                    state.escalated = true;
+                  }
+                }
+              }
+            }
+            turnRef = state.turn;
             // The sentinel is not a real model, so every routed request must be rewritten,
             // including follow-ups that reuse the tier chosen for the turn.
             const tier = state.tier ?? current;
@@ -287,6 +410,9 @@ export async function startProxy({ upstreamURL = ANTHROPIC_BASE_URL, route = ask
       // Under JEV_DEBUG, ask for an uncompressed stream so the model the API reports can be
       // read back out of it. Not worth the bandwidth cost in normal operation.
       if (process.env.JEV_DEBUG) delete headers["accept-encoding"];
+      // The evaluation log reads token usage out of the response, which needs it uncompressed.
+      if (turnRef) delete headers["accept-encoding"];
+      const sentAt = Date.now();
       const upstream = transport.request(
         {
           hostname: target.hostname,
@@ -317,6 +443,20 @@ export async function startProxy({ upstreamURL = ANTHROPIC_BASE_URL, route = ask
             return;
           }
           res.writeHead(up.statusCode, up.headers);
+          if (turnRef) {
+            const turn = turnRef;
+            if (up.statusCode >= 400) turn.apiErrors += 1;
+            let first = true;
+            // A stream repeats usage fields (message_start, then cumulative message_delta), so
+            // keep the largest value of each per response and add it to the turn once.
+            const seen = {};
+            up.on("data", (c) => {
+              if (first && openingRequest) turn.ttfbMs = Date.now() - sentAt;
+              first = false;
+              for (const [k, v] of Object.entries(parseUsage(c.toString("utf8")))) seen[k] = Math.max(seen[k] ?? 0, v);
+            });
+            up.on("end", () => addUsage(turn, seen));
+          }
           // Report the model the API itself says it used, so the routing can be confirmed
           // from the wire rather than trusted from our own decision log. Claude Code's UI
           // always shows the model it asked for, never the one we rewrote to.
