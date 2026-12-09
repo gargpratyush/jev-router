@@ -213,6 +213,10 @@ sub-agents are pinned separately. Routing is fail-open: Jev failure never blocks
 | `JEV_CODEX_BALANCED_MODEL` | Codex | Balanced model; defaults to `gpt-5.6-terra`. |
 | `JEV_CODEX_STRONG_MODEL` | Codex | Strong model; defaults to `gpt-5.6-sol`. |
 | `JEV_CODEX_LONG_MODEL` | Codex | Long model; defaults to `gpt-6-astra`. |
+| `JEV_EVAL_LOG` | Claude | Off by default. `1` (or a path) writes the evaluation log; see [Evaluation and replay](#evaluation-and-replay). |
+| `JEV_EVAL_RETENTION_DAYS` | Claude | Days of evaluation log kept; older lines are dropped at start-up. Default 30; `0` keeps everything. |
+| `JEV_LOOP_ESCALATE` | Claude | Off by default. `1` or `error`: lifts a turn one tier mid-loop on a tool error; add `side-effect` (e.g. `error,side-effect`) to also lift on Bash/Write/Edit calls. |
+| `JEV_STATUS_RETENTION_DAYS` | Claude | Days before old status files are deleted. Default 7 (unchanged). |
 
 Existing environment variables have highest precedence, followed by `.env` in the launch
 directory, `~/.jev-router.env`, and the legacy `~/.jev-claude.env`.
@@ -221,6 +225,28 @@ Tier definitions, Jev's question, confidence thresholds, and timeouts live in `s
 Both launchers send Jev the exact models in the signed-in account's native catalog, so model
 versions such as `claude-opus-4-8` and `claude-opus-5` remain separate choices. Static model
 ids are used only until the CLI fetches its catalog.
+
+## Evaluation and replay
+
+Nothing here changes routing unless you turn it on. Claude Code interface only for now.
+
+**Evaluation log.** With `JEV_EVAL_LOG=1`, each routed turn appends two JSONL records to
+`~/.jev-router/eval.jsonl`: a `decision` (tier before and after, Jev's choice, confidence,
+probabilities and factor scores, context size, reason) and, when the next turn starts or the
+session ends, an `outcome` (tool calls, tool errors, side-effect tools, retries, API errors,
+time to first byte, token usage, mid-loop escalations, and whether the next prompt reads as a
+correction). Prompt and response text are never written; session ids are hashed.
+
+**Loop escalation.** A turn keeps the tier it opened with for every tool-loop continuation. With
+`JEV_LOOP_ESCALATE=error` (`1` means the same; name `side-effect` explicitly to add it) a tool error or a call to Bash,
+Write, Edit, MultiEdit or NotebookEdit lifts the turn one tier, once, never past Opus and never
+into Fable. It never lowers a tier. The switch rebuilds the prompt cache for the rest of the turn.
+
+**Replay.** `jev-router replay --policy <file>` re-applies a policy to the saved log without
+calling Jev and reports tier changes, estimated cost against the logged run (list prices), the
+downgrades that lack a success signal, and, separately from the savings, how many logged
+downgrades were followed by an error, retry or correction. Details and the policy file format
+are in [docs/evaluation.md](docs/evaluation.md).
 
 ## Compatibility notes
 

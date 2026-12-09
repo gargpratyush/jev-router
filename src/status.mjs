@@ -13,7 +13,12 @@ const DIR_MODE = 0o700;
 const FILE_MODE = 0o600;
 
 // Files not updated for this long belong to finished sessions and are removed.
-export const STALE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
+// JEV_STATUS_RETENTION_DAYS changes the window; the default stays 7 days.
+export function retentionMs(env = process.env) {
+  const days = Number(env.JEV_STATUS_RETENTION_DAYS);
+  return (Number.isFinite(days) && days > 0 ? days : 7) * 24 * 60 * 60 * 1000;
+}
+export const STALE_AFTER_MS = retentionMs();
 let pruned = false;
 
 const fileFor = (sessionId) => join(DIR, `${sessionId.replace(/[^\w-]/g, "")}.json`);
